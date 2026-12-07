@@ -4,12 +4,14 @@ Jokic PRA Tracker
 -----------------
 Long-running bot that, for every Denver Nuggets game:
   1. Tweets Jokic's DraftKings Points+Rebounds+Assists line ~5 min before tip.
-  2. Polls ESPN's box score after the game and tweets OVER / UNDER / PUSH
+  2. Checks Highlightly's NBA box score after the game and tweets OVER / UNDER / PUSH
      vs. the line from that pre-game tweet, plus the season-long running record.
 
 Environment variables
   ODDS_API_KEY           The Odds API key (the-odds-api.com)
+  HIGHLIGHTLY_API_KEY    Highlightly NBA API key (free Basic plan: 100 requests/day)
   X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN, X_ACCESS_SECRET   X app OAuth 1.0a creds
+  NTFY_TOPIC             Optional ntfy.sh topic for phone alerts when stats keep failing
   DRY_RUN                "1" (default) logs tweets instead of posting. Set "0" to go live.
   STATE_PATH             Where to persist state (default ./state.json)
 """
@@ -25,29 +27,31 @@ import requests
 
 # ----------------------------------------------------------------- config ---
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "")
+HIGHLIGHTLY_API_KEY = os.environ.get("HIGHLIGHTLY_API_KEY", "").strip()
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 DRY_RUN = os.environ.get("DRY_RUN", "1") != "0"
 STATE_PATH = Path(os.environ.get("STATE_PATH", "state.json"))
 
 BOOK = "draftkings"
 MARKET = "player_points_rebounds_assists"   # Odds API market key for PRA
 PLAYER_NAME = "nikola jokic"                # compared after accent-stripping
-JOKIC_ESPN_ID = "3112335"                   # ESPN athlete id
 TEAM_NAME = "Denver Nuggets"
-TEAM_ABBR = "DEN"
 HASHTAGS = "#Jokić #Jokic #Joker #JokićPRA #JokicPRA #JokerPRA #Nuggets"   # last line of every tweet
 
 ODDS_BASE = "https://api.the-odds-api.com/v4"
-# ESPN's public (undocumented) feeds; no key needed, but they can change without notice.
-ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
-ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
+HL_BASE = "https://nba.highlightly.net"     # key goes in the x-rapidapi-key header
+# Highlightly files games under the Denver-local date. UTC-7 gives the right date
+# all year (games never tip within an hour of local midnight), with no tz database.
+HL_DATE_OFFSET = timedelta(hours=7)
+NTFY_BASE = "https://ntfy.sh"
 
 TICK_SECONDS = 30
 PRE_TWEET_MINUTES = 5          # tweet the line this many minutes before tip
-POLL_AFTER_TIP_MINUTES = 100   # start polling the box score this long after tip
-GIVE_UP_HOURS = 6              # abandon a game this long after tip
+POLL_AFTER_TIP_MINUTES = 100   # start checking the box score this long after tip
+GIVE_UP_HOURS = 48             # stop trying to grade this long after tip (and send an alert)
+ALERT_AFTER_MINUTES = 60       # alert once stats requests have failed this long in a row
 SOON_MINUTES = 90              # a game tipping within this window counts as "soon"
 SOON_REFRESH_MINUTES = 3       # schedule refresh interval while a game is soon
-ID_LOOKUP_MINUTES = 120        # start matching the ESPN game id this long before tip
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("jokic-pra")
@@ -82,6 +86,27 @@ def due(game, key, seconds):
         return False
     game[key] = now_utc().isoformat()
     return True
+
+
+def grade_interval_seconds(elapsed):
+    """How often to check for the final box score, given time since checking began.
+
+    Every 5 minutes for the first hour (a normal game ends in that window), then
+    every 30 minutes until 6 hours, then hourly, so a long outage or a postponed
+    game can't burn through the 100 requests/day on the free plan.
+    """
+    if elapsed < timedelta(hours=1):
+        return 5 * 60
+    if elapsed < timedelta(hours=6):
+        return 30 * 60
+    return 60 * 60
+
+
+def short_err(e):
+    """One-line description of an exception, for the log and alerts."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return f"HTTP {e.response.status_code}"
+    return f"{type(e).__name__}: {str(e)[:150]}"
 
 
 # ------------------------------------------------------------------ state ---
@@ -120,6 +145,19 @@ def tweet(text):
     finally:
         client.session.close()
     return True
+
+
+def alert(message):
+    """Phone alert via ntfy.sh (free, no account). Never raises; logs only in dry-run."""
+    log.warning("ALERT: %s", message)
+    if DRY_RUN or not NTFY_TOPIC:
+        return
+    try:
+        r = requests.post(f"{NTFY_BASE}/{NTFY_TOPIC}", data=message.encode("utf-8"),
+                          headers={"Title": "Jokic PRA bot"}, timeout=15)
+        r.raise_for_status()
+    except Exception as e:
+        log.warning("Could not send alert: %s", short_err(e))
 
 
 # ------------------------------------------------------------- data sources --
@@ -167,45 +205,53 @@ def get_line(event_id):
     return None
 
 
-def find_espn_event_id(tip):
-    """Match our event to an ESPN game id by team + tip time.
-
-    ESPN files games under the US date, which can be the UTC date or the day
-    before, so check both. Past dates stay available, so late games are fine.
-    """
-    for day in (tip - timedelta(days=1), tip):
-        r = requests.get(ESPN_SCOREBOARD, params={"dates": day.strftime("%Y%m%d")}, timeout=20)
-        r.raise_for_status()
-        for ev in r.json().get("events", []):
-            teams = [c["team"]["abbreviation"] for c in ev["competitions"][0]["competitors"]]
-            if TEAM_ABBR in teams and abs((parse_ts(ev["date"]) - tip).total_seconds()) < 3 * 3600:
-                return ev["id"]
-    return None
+class StatsError(Exception):
+    """The stats source answered, but not with something we can grade from."""
 
 
-def get_jokic_box(event_id):
-    """Return (is_final, stats|None). stats None == DNP."""
-    r = requests.get(ESPN_SUMMARY, params={"event": event_id}, timeout=20)
+def hl_get(path, params=None):
+    r = requests.get(f"{HL_BASE}{path}", headers={"x-rapidapi-key": HIGHLIGHTLY_API_KEY},
+                     params=params, timeout=20)
     r.raise_for_status()
-    data = r.json()
-    final = bool(data["header"]["competitions"][0]["status"]["type"]["completed"])
-    for team in data.get("boxscore", {}).get("players", []):
-        for block in team.get("statistics", []):
-            keys = block.get("keys", [])
-            for a in block.get("athletes", []):
-                ath = a.get("athlete", {})
-                if str(ath.get("id")) != JOKIC_ESPN_ID and norm(ath.get("displayName", "")) != PLAYER_NAME:
-                    continue
-                stats = dict(zip(keys, a.get("stats", [])))
-                mins = stats.get("minutes", "")
-                if a.get("didNotPlay") or not mins.isdigit() or int(mins) == 0:
-                    return final, None
-                return final, {
-                    "pts": int(stats["points"]),
-                    "reb": int(stats["rebounds"]),
-                    "ast": int(stats["assists"]),
-                }
-    return final, None
+    return r.json(), r.headers.get("x-ratelimit-requests-remaining", "?")
+
+
+def find_hl_match(tip):
+    """Find the Nuggets game on Highlightly by Denver-local date + tip time (1 request).
+
+    Returns (match_id, state_description, requests_left_today), or (None, None, left).
+    """
+    data, left = hl_get("/matches", {"league": "NBA", "date": (tip - HL_DATE_OFFSET).strftime("%Y-%m-%d"),
+                                     "timezone": "America/Denver"})
+    for m in data.get("data") or []:
+        teams = ((m.get("homeTeam") or {}).get("name", ""), (m.get("awayTeam") or {}).get("name", ""))
+        if "Nuggets" not in teams and TEAM_NAME not in teams:
+            continue
+        if abs((parse_ts(m["date"]) - tip).total_seconds()) < 3 * 3600:
+            return m["id"], ((m.get("state") or {}).get("description") or ""), left
+    return None, None, left
+
+
+def get_jokic_box(match_id):
+    """Return Jokic's stats from a finished game (1 request), or None if he didn't play.
+
+    Highlightly lists players who didn't play with no statistics. If Jokic is
+    missing entirely, that's a data problem, not a DNP, so raise and retry.
+    """
+    data, _ = hl_get(f"/box-score/{match_id}")
+    for side in data:
+        for p in side.get("boxScores") or []:
+            if norm((p.get("player") or {}).get("name", "")) != PLAYER_NAME:
+                continue
+            st = {s.get("name"): s.get("value") for s in p.get("statistics") or []}
+            if not st.get("Total Minutes Played"):
+                return None
+            return {
+                "pts": int(st["Total Points Scored"]),
+                "reb": int(st["Total Rebounds"]),
+                "ast": int(st["Total Assists"]),
+            }
+    raise StatsError("Jokic not in the box score yet")
 
 
 # ----------------------------------------------------------------- tweets ---
@@ -262,7 +308,6 @@ def refresh_schedule(state):
             if not game["done"] and game["tip"] != ev["commence_time"]:
                 log.info("Tip time changed for %s: %s -> %s", game["matchup"], game["tip"], ev["commence_time"])
                 game["tip"] = ev["commence_time"]
-                game.pop("espn_event_id", None)  # re-match against the new time
             continue
         home = ev["home_team"] == TEAM_NAME
         opp = ev["away_team"] if home else ev["home_team"]
@@ -275,20 +320,50 @@ def refresh_schedule(state):
         log.info("Tracking new game: %s at %s", state["games"][ev["id"]]["matchup"], ev["commence_time"])
 
 
+def check_final_stats(game, tip):
+    """Return (is_final, stats|None). stats None == DNP. Raises on any data problem."""
+    match_id, state_desc, left = find_hl_match(tip)
+    if not match_id:
+        raise StatsError("game not found on Highlightly")
+    game["hl_match_id"] = match_id
+    if not state_desc.lower().startswith("finished"):
+        log.info("%s not final yet (%s); %s stats requests left today",
+                 game["matchup"], state_desc or "no state", left)
+        return False, None
+    return True, get_jokic_box(match_id)
+
+
+def stats_failed(game, err, interval):
+    """One log line per failure; one phone alert once failures have lasted an hour."""
+    now = now_utc()
+    since = parse_ts(game.setdefault("stats_fail_since", now.isoformat()))
+    log.warning("Stats check for %s failed: %s; next try in %d min",
+                game["matchup"], short_err(err), interval // 60)
+    if not game.get("stats_alerted") and now - since >= timedelta(minutes=ALERT_AFTER_MINUTES):
+        game["stats_alerted"] = True
+        alert(f"Stats for {game['matchup']} have failed for over an hour ({short_err(err)}). "
+              f"Still retrying for up to {GIVE_UP_HOURS}h after tip.")
+
+
+def stats_ok(game):
+    game.pop("stats_fail_since", None)
+    if game.pop("stats_alerted", False):
+        alert(f"Stats for {game['matchup']} are working again.")
+
+
 def process_game(state, game):
     now = now_utc()
     tip = parse_ts(game["tip"])
     until_tip = tip - now
 
     if now > tip + timedelta(hours=GIVE_UP_HOURS):
-        log.warning("Giving up on %s", game["event_id"])
+        if game.get("pre_posted"):
+            what = "the result tweet never went out" if game.get("result") else "please grade it by hand"
+            alert(f"Gave up on {game['matchup']} ({tip - HL_DATE_OFFSET:%b %d}) after {GIVE_UP_HOURS}h: {what}.")
+        else:
+            log.warning("Giving up on %s", game["matchup"])
         game["done"] = True
         return
-
-    # 0) Match the ESPN game id ahead of time
-    if (not game.get("espn_event_id") and until_tip <= timedelta(minutes=ID_LOOKUP_MINUTES)
-            and due(game, "last_id_try", 300)):
-        game["espn_event_id"] = find_espn_event_id(tip)
 
     # 1) Pre-game tweet at T-5 min (retry once a minute until tip if no line yet)
     if (not game.get("pre_posted") and timedelta(0) < until_tip <= timedelta(minutes=PRE_TWEET_MINUTES)
@@ -301,25 +376,29 @@ def process_game(state, game):
         else:
             log.info("No DraftKings PRA line for Jokic yet")
 
-    # 2) Post-game grading
-    if now >= tip + timedelta(minutes=POLL_AFTER_TIP_MINUTES) and due(game, "last_box_try", 60):
+    # 2) Post-game grading. Stats checks back off (see grade_interval_seconds);
+    #    once graded, a failed result tweet is retried every minute (no stats requests).
+    grade_start = tip + timedelta(minutes=POLL_AFTER_TIP_MINUTES)
+    interval = 60 if game.get("result") else grade_interval_seconds(now - grade_start)
+    if now >= grade_start and due(game, "last_box_try", interval):
         if not game.get("posted"):
             log.warning("No pre-game line was tweeted for %s; skipping.", game["event_id"])
             game["done"] = True
             return
-        if not game.get("espn_event_id"):
-            game["espn_event_id"] = find_espn_event_id(tip)
-            if not game["espn_event_id"]:
-                return
         season = season_label(tip)
         rec = record_for(state, season)
 
         # Grade once. The result and the record bump are stored together, so if
         # the tweet below fails we retry only the tweet, never the count.
         if not game.get("result"):
-            final, stats = get_jokic_box(game["espn_event_id"])
+            try:
+                final, stats = check_final_stats(game, tip)
+            except Exception as e:
+                stats_failed(game, e, interval)
+                return
+            stats_ok(game)
             if not final:
-                return  # not final yet
+                return
             if stats is None:
                 result = "VOID"
             else:
@@ -343,25 +422,28 @@ def process_game(state, game):
 def main():
     if not ODDS_API_KEY:
         raise SystemExit("Set ODDS_API_KEY")
-    log.info("Starting. DRY_RUN=%s", DRY_RUN)
+    if not HIGHLIGHTLY_API_KEY:
+        raise SystemExit("Set HIGHLIGHTLY_API_KEY")
+    log.info("Starting. DRY_RUN=%s, phone alerts %s", DRY_RUN, "on" if NTFY_TOPIC else "off")
     state = load_state()
     while True:
+        # Failures are logged as one line each and retried on the next tick.
         try:
             refresh_schedule(state)
-        except Exception:
-            log.exception("Schedule refresh failed; will retry")
+        except Exception as e:
+            log.warning("Schedule refresh failed: %s; will retry", short_err(e))
         # Each game gets its own try so one bad request can't stall the others.
         for game in state["games"].values():
             if game["done"]:
                 continue
             try:
                 process_game(state, game)
-            except Exception:
-                log.exception("Processing %s failed; will retry", game["event_id"])
+            except Exception as e:
+                log.warning("Processing %s failed: %s; will retry", game.get("matchup", game["event_id"]), short_err(e))
         try:
             save_state(state)
-        except Exception:
-            log.exception("Saving state failed; will retry")
+        except Exception as e:
+            log.warning("Saving state failed: %s; will retry", short_err(e))
         time.sleep(TICK_SECONDS)
 
 
