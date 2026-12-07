@@ -52,6 +52,9 @@ GIVE_UP_HOURS = 48             # stop trying to grade this long after tip (and s
 ALERT_AFTER_MINUTES = 60       # alert once stats requests have failed this long in a row
 SOON_MINUTES = 90              # a game tipping within this window counts as "soon"
 SOON_REFRESH_MINUTES = 3       # schedule refresh interval while a game is soon
+DUPLICATE_WINDOW_HOURS = 6     # a "new" game vs the same opponent this close to a tracked one is the same game
+DAILY_CHECK_HOUR_MT = 8        # daily schedule check from this hour, Denver time
+UNTRACKED_ALERT_HOURS = 3      # alert if today's game still isn't listed this long before tip
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("jokic-pra")
@@ -216,19 +219,29 @@ def hl_get(path, params=None):
     return r.json(), r.headers.get("x-ratelimit-requests-remaining", "?")
 
 
+def hl_nuggets_matches(denver_date):
+    """Nuggets games Highlightly lists for a Denver-local date (1 request).
+
+    Returns ([(match_id, tip, state_description), ...], requests_left_today).
+    """
+    data, left = hl_get("/matches", {"league": "NBA", "date": denver_date, "timezone": "America/Denver"})
+    found = []
+    for m in data.get("data") or []:
+        teams = ((m.get("homeTeam") or {}).get("name", ""), (m.get("awayTeam") or {}).get("name", ""))
+        if "Nuggets" in teams or TEAM_NAME in teams:
+            found.append((m["id"], parse_ts(m["date"]), (m.get("state") or {}).get("description") or ""))
+    return found, left
+
+
 def find_hl_match(tip):
-    """Find the Nuggets game on Highlightly by Denver-local date + tip time (1 request).
+    """Find our game on Highlightly by Denver-local date + tip time (1 request).
 
     Returns (match_id, state_description, requests_left_today), or (None, None, left).
     """
-    data, left = hl_get("/matches", {"league": "NBA", "date": (tip - HL_DATE_OFFSET).strftime("%Y-%m-%d"),
-                                     "timezone": "America/Denver"})
-    for m in data.get("data") or []:
-        teams = ((m.get("homeTeam") or {}).get("name", ""), (m.get("awayTeam") or {}).get("name", ""))
-        if "Nuggets" not in teams and TEAM_NAME not in teams:
-            continue
-        if abs((parse_ts(m["date"]) - tip).total_seconds()) < 3 * 3600:
-            return m["id"], ((m.get("state") or {}).get("description") or ""), left
+    found, left = hl_nuggets_matches((tip - HL_DATE_OFFSET).strftime("%Y-%m-%d"))
+    for match_id, hl_tip, desc in found:
+        if abs((hl_tip - tip).total_seconds()) < 3 * 3600:
+            return match_id, desc, left
     return None, None, left
 
 
@@ -311,13 +324,73 @@ def refresh_schedule(state):
             continue
         home = ev["home_team"] == TEAM_NAME
         opp = ev["away_team"] if home else ev["home_team"]
+        matchup = f"Nuggets vs {opp}" if home else f"Nuggets @ {opp}"
+        tip = parse_ts(ev["commence_time"])
+
+        # The Odds API sometimes lists a game early, drops it, then relists it under
+        # a new id. Adopt the entry we already have instead of tracking it twice
+        # (which would mean two pre-game tweets).
+        same = next((gid for gid, g in state["games"].items()
+                     if not g["done"] and g["matchup"] == matchup
+                     and abs(parse_ts(g["tip"]) - tip) <= timedelta(hours=DUPLICATE_WINDOW_HOURS)), None)
+        if same:
+            game = state["games"].pop(same)
+            log.info("Game relisted under a new id: %s (%s -> %s), tip %s -> %s",
+                     matchup, same[:8], ev["id"][:8], game["tip"], ev["commence_time"])
+            game.update(event_id=ev["id"], tip=ev["commence_time"])
+            state["games"][ev["id"]] = game
+            continue
+
         state["games"][ev["id"]] = {
             "event_id": ev["id"],
             "tip": ev["commence_time"],
-            "matchup": f"Nuggets vs {opp}" if home else f"Nuggets @ {opp}",
+            "matchup": matchup,
             "done": False,
         }
-        log.info("Tracking new game: %s at %s", state["games"][ev["id"]]["matchup"], ev["commence_time"])
+        log.info("Tracking new game: %s at %s", matchup, ev["commence_time"])
+
+
+def log_known_games(state):
+    upcoming = sorted((g for g in state["games"].values() if not g["done"]), key=lambda g: g["tip"])
+    listed = "; ".join(f"{g['matchup']} {parse_ts(g['tip']) - HL_DATE_OFFSET:%a %b %d %H:%M} MT"
+                       for g in upcoming) or "none"
+    log.info("Games listed by The Odds API so far: %s (it lists games about 1-2 days ahead, "
+             "so this is not the full schedule)", listed)
+
+
+def daily_check(state):
+    """Once a day (from 8 AM Denver time): log known games, and ask Highlightly whether the
+    Nuggets play today. If they do and The Odds API still hasn't listed the game 3 hours
+    before tip, send one alert, since without a line there's nothing to tweet.
+    """
+    now = now_utc()
+    today = (now - HL_DATE_OFFSET).strftime("%Y-%m-%d")
+    chk = state.setdefault("daily_check", {})
+    if chk.get("date") != today:
+        if (now - HL_DATE_OFFSET).hour < DAILY_CHECK_HOUR_MT:
+            return
+        chk.clear()
+        chk["date"] = today
+        log_known_games(state)
+    if not chk.get("checked") and due(chk, "last_try", 3600):
+        try:
+            found, _ = hl_nuggets_matches(today)
+        except Exception as e:
+            log.warning("Daily schedule check failed: %s; retrying in 60 min", short_err(e))
+            return
+        chk["checked"] = True
+        chk["tips"] = [t.isoformat() for _, t, _ in found]
+        if found:
+            log.info("Highlightly: Nuggets play today at %s",
+                     ", ".join(f"{t - HL_DATE_OFFSET:%H:%M} MT" for _, t, _ in found))
+    for t in chk.get("tips", []):
+        tip = parse_ts(t)
+        if t in chk.get("alerted", []) or now < tip - timedelta(hours=UNTRACKED_ALERT_HOURS) or now > tip:
+            continue
+        if not any(abs(parse_ts(g["tip"]) - tip) < timedelta(hours=3) for g in state["games"].values()):
+            chk.setdefault("alerted", []).append(t)
+            alert(f"The Nuggets play today at {tip - HL_DATE_OFFSET:%H:%M} MT, but The Odds API "
+                  f"hasn't listed the game, so no pre-game tweet is scheduled.")
 
 
 def check_final_stats(game, tip):
@@ -426,12 +499,17 @@ def main():
         raise SystemExit("Set HIGHLIGHTLY_API_KEY")
     log.info("Starting. DRY_RUN=%s, phone alerts %s", DRY_RUN, "on" if NTFY_TOPIC else "off")
     state = load_state()
+    log_known_games(state)
     while True:
         # Failures are logged as one line each and retried on the next tick.
         try:
             refresh_schedule(state)
         except Exception as e:
             log.warning("Schedule refresh failed: %s; will retry", short_err(e))
+        try:
+            daily_check(state)
+        except Exception as e:
+            log.warning("Daily schedule check failed: %s; will retry", short_err(e))
         # Each game gets its own try so one bad request can't stall the others.
         for game in state["games"].values():
             if game["done"]:

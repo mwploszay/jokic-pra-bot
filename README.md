@@ -31,6 +31,8 @@ The bot runs as a long-lived loop that checks every 30 seconds. It refreshes the
 
 After the game it checks for the final box score every 5 minutes for the first hour, then every 30 minutes, then hourly, so a long outage stays well inside the free plan's daily request limit. Each failure is logged as a single line. If stats keep failing for an hour, it sends a phone alert (and another when they recover). If a game still can't be graded 48 hours after tip, it stops and alerts that the game needs grading by hand.
 
+The schedule comes from The Odds API, which lists games only about 1-2 days ahead. If it drops a game and relists it under a new ID, the bot keeps the entry it already has, so there's no second pre-game tweet. As a safety net, each morning the bot asks Highlightly whether the Nuggets play that day. If The Odds API still hasn't listed that game 3 hours before tip, it sends an alert.
+
 ## Configuration
 
 All settings come from environment variables. No keys are stored in the code.
