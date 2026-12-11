@@ -6,6 +6,7 @@
 # Bot's saved progress (live season record, game history)
 state.json
 state.tmp
+events.jsonl
 *.tmp
 
 # Logs

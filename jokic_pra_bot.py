@@ -14,6 +14,7 @@ Environment variables
   NTFY_TOPIC             Optional ntfy.sh topic for phone alerts when stats keep failing
   DRY_RUN                "1" (default) logs tweets instead of posting. Set "0" to go live.
   STATE_PATH             Where to persist state (default ./state.json)
+  EVENTS_PATH            Error / skipped-tweet log read by status_email.py (default events.jsonl next to state)
 """
 import json
 import logging
@@ -31,6 +32,8 @@ HIGHLIGHTLY_API_KEY = os.environ.get("HIGHLIGHTLY_API_KEY", "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 DRY_RUN = os.environ.get("DRY_RUN", "1") != "0"
 STATE_PATH = Path(os.environ.get("STATE_PATH", "state.json"))
+EVENTS_PATH = Path(os.environ.get("EVENTS_PATH") or STATE_PATH.with_name("events.jsonl"))
+EVENTS_KEEP_DAYS = 14
 
 BOOK = "draftkings"
 MARKET = "player_points_rebounds_assists"   # Odds API market key for PRA
@@ -112,6 +115,52 @@ def short_err(e):
     return f"{type(e).__name__}: {str(e)[:150]}"
 
 
+# ------------------------------------------------------------- event log ---
+# One JSON object per line, read by status_email.py for the daily status email.
+def record_event(kind, **fields):
+    """Append an event ("error" or "skipped"). Never raises."""
+    try:
+        with EVENTS_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_utc().isoformat(), "kind": kind, **fields}) + "\n")
+    except Exception as e:
+        log.warning("Could not write event log: %s", short_err(e))
+
+
+def note_error(source, err):
+    """Log an error event once per exception, even if it's caught again further up."""
+    if getattr(err, "_noted", False):
+        return
+    try:
+        err._noted = True
+    except Exception:
+        pass
+    record_event("error", source=source, detail=short_err(err))
+
+
+def note_skipped(game, which, reason):
+    record_event("skipped", tweet=which, matchup=game.get("matchup", "?"), reason=reason)
+
+
+def trim_events():
+    """Drop events older than EVENTS_KEEP_DAYS. Never raises."""
+    try:
+        if not EVENTS_PATH.exists():
+            return
+        cutoff = now_utc() - timedelta(days=EVENTS_KEEP_DAYS)
+        keep = []
+        for line in EVENTS_PATH.read_text(encoding="utf-8").splitlines():
+            try:
+                if parse_ts(json.loads(line)["ts"]) >= cutoff:
+                    keep.append(line)
+            except Exception:
+                continue
+        tmp = EVENTS_PATH.with_suffix(".tmp")
+        tmp.write_text("".join(l + "\n" for l in keep), encoding="utf-8")
+        tmp.replace(EVENTS_PATH)
+    except Exception as e:
+        log.warning("Could not trim event log: %s", short_err(e))
+
+
 # ------------------------------------------------------------------ state ---
 def load_state():
     if STATE_PATH.exists():
@@ -145,6 +194,9 @@ def tweet(text):
     )
     try:
         client.create_tweet(text=text)
+    except Exception as e:
+        note_error("X API", e)
+        raise
     finally:
         client.session.close()
     return True
@@ -161,6 +213,7 @@ def alert(message):
         r.raise_for_status()
     except Exception as e:
         log.warning("Could not send alert: %s", short_err(e))
+        note_error("ntfy phone alert", e)
 
 
 # ------------------------------------------------------------- data sources --
@@ -372,11 +425,13 @@ def daily_check(state):
         chk.clear()
         chk["date"] = today
         log_known_games(state)
+        trim_events()
     if not chk.get("checked") and due(chk, "last_try", 3600):
         try:
             found, _ = hl_nuggets_matches(today)
         except Exception as e:
             log.warning("Daily schedule check failed: %s; retrying in 60 min", short_err(e))
+            note_error("Highlightly (daily schedule check)", e)
             return
         chk["checked"] = True
         chk["tips"] = [t.isoformat() for _, t, _ in found]
@@ -389,6 +444,9 @@ def daily_check(state):
             continue
         if not any(abs(parse_ts(g["tip"]) - tip) < timedelta(hours=3) for g in state["games"].values()):
             chk.setdefault("alerted", []).append(t)
+            record_event("error", source="Schedule",
+                         detail=f"today's game at {tip - HL_DATE_OFFSET:%H:%M} MT not listed by "
+                                f"The Odds API {UNTRACKED_ALERT_HOURS}h before tip")
             alert(f"The Nuggets play today at {tip - HL_DATE_OFFSET:%H:%M} MT, but The Odds API "
                   f"hasn't listed the game, so no pre-game tweet is scheduled.")
 
@@ -412,6 +470,7 @@ def stats_failed(game, err, interval):
     since = parse_ts(game.setdefault("stats_fail_since", now.isoformat()))
     log.warning("Stats check for %s failed: %s; next try in %d min",
                 game["matchup"], short_err(err), interval // 60)
+    note_error("Box-score source (Highlightly)", err)
     if not game.get("stats_alerted") and now - since >= timedelta(minutes=ALERT_AFTER_MINUTES):
         game["stats_alerted"] = True
         alert(f"Stats for {game['matchup']} have failed for over an hour ({short_err(err)}). "
@@ -433,6 +492,8 @@ def process_game(state, game):
         if game.get("pre_posted"):
             what = "the result tweet never went out" if game.get("result") else "please grade it by hand"
             alert(f"Gave up on {game['matchup']} ({tip - HL_DATE_OFFSET:%b %d}) after {GIVE_UP_HOURS}h: {what}.")
+            note_skipped(game, "post-game", f"gave up after {GIVE_UP_HOURS}h: "
+                         + ("result tweet kept failing" if game.get("result") else "no final box score"))
         else:
             log.warning("Giving up on %s", game["matchup"])
         game["done"] = True
@@ -441,13 +502,22 @@ def process_game(state, game):
     # 1) Pre-game tweet at T-5 min (retry once a minute until tip if no line yet)
     if (not game.get("pre_posted") and timedelta(0) < until_tip <= timedelta(minutes=PRE_TWEET_MINUTES)
             and due(game, "last_pre_try", 60)):
-        ln = get_line(game["event_id"])
+        try:
+            ln = get_line(game["event_id"])
+        except Exception as e:
+            note_error("Odds API (line)", e)
+            raise
         if ln:
             if tweet(pre_game_text(game, ln)):
                 game["posted"] = ln  # graded against exactly what we tweeted
                 game["pre_posted"] = True
+                game["pre_posted_at"] = now_utc().isoformat()
         else:
             log.info("No DraftKings PRA line for Jokic yet")
+    if not game.get("pre_posted") and until_tip <= timedelta(0) and not game.get("pre_skip_noted"):
+        game["pre_skip_noted"] = True
+        note_skipped(game, "pre-game", "no DraftKings PRA line for Jokic by tip" if game.get("last_pre_try")
+                     else "bot made no attempt before tip (it was down, or the game was listed late)")
 
     # 2) Post-game grading. Stats checks back off (see grade_interval_seconds);
     #    once graded, a failed result tweet is retried every minute (no stats requests).
@@ -456,6 +526,7 @@ def process_game(state, game):
     if now >= grade_start and due(game, "last_box_try", interval):
         if not game.get("posted"):
             log.warning("No pre-game line was tweeted for %s; skipping.", game["event_id"])
+            note_skipped(game, "post-game", "no pre-game line was tweeted to grade against")
             game["done"] = True
             return
         season = season_label(tip)
@@ -489,6 +560,7 @@ def process_game(state, game):
         else:
             text = post_game_text(game, game["stats"], game["result"], rec, season)
         if tweet(text):
+            game["result_posted_at"] = now_utc().isoformat()
             game["done"] = True
 
 
@@ -500,16 +572,19 @@ def main():
     log.info("Starting. DRY_RUN=%s, phone alerts %s", DRY_RUN, "on" if NTFY_TOPIC else "off")
     state = load_state()
     log_known_games(state)
+    trim_events()
     while True:
         # Failures are logged as one line each and retried on the next tick.
         try:
             refresh_schedule(state)
         except Exception as e:
             log.warning("Schedule refresh failed: %s; will retry", short_err(e))
+            note_error("Odds API (schedule)", e)
         try:
             daily_check(state)
         except Exception as e:
             log.warning("Daily schedule check failed: %s; will retry", short_err(e))
+            note_error("Daily schedule check", e)
         # Each game gets its own try so one bad request can't stall the others.
         for game in state["games"].values():
             if game["done"]:
@@ -517,11 +592,14 @@ def main():
             try:
                 process_game(state, game)
             except Exception as e:
-                log.warning("Processing %s failed: %s; will retry", game.get("matchup", game["event_id"]), short_err(e))
+                name = game.get("matchup", game["event_id"])
+                log.warning("Processing %s failed: %s; will retry", name, short_err(e))
+                note_error(f"Processing {name}", e)
         try:
             save_state(state)
         except Exception as e:
             log.warning("Saving state failed: %s; will retry", short_err(e))
+            note_error("Saving state", e)
         time.sleep(TICK_SECONDS)
 
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily status email for the Jokic PRA bot
+# Deliberately no dependency on jokic-pra-bot.service: this must run even when the bot is down.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=jokic
+# Lets the jokic user read the bot's journal (to report crashes).
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/jokic-pra-bot
+EnvironmentFile=/etc/jokic-pra-bot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/jokic-pra-bot/venv/bin/python status_email.py

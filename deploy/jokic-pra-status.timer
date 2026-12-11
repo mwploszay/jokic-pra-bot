@@ -1,0 +1,10 @@
+[Unit]
+Description=Send the Jokic PRA bot status email daily at 6:00 AM Eastern
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 America/New_York
+# If the server was off at 6:00, send as soon as it's back up.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
