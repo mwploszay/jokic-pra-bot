@@ -45,8 +45,9 @@ All settings come from environment variables. No keys are stored in the code.
 | `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_SECRET` | X app OAuth 1.0a credentials (only needed for live posting) |
 | `DRY_RUN` | `1` (the default) prints tweets instead of posting them. `0` posts for real. |
 | `STATE_PATH` | Where to save progress (default `./state.json`) |
-| `STATUS_SMTP_USER`, `STATUS_SMTP_APP_PASSWORD` | Gmail account and [app password](https://myaccount.google.com/apppasswords) that send the daily status email |
-| `STATUS_EMAIL_TO` | Where the daily status email goes |
+| `STATUS_EMAIL_TO` | Where the daily status email goes (must be verified in the ntfy account) |
+| `STATUS_NTFY_TOPIC` | ntfy topic used to send the status email (separate from `NTFY_TOPIC`, so the daily report doesn't ping the phone) |
+| `STATUS_NTFY_TOKEN` | ntfy.sh access token; ntfy.sh only forwards email for signed-in accounts (free tier: 5 emails/day) |
 
 ## Running in dry-run mode
 
@@ -91,7 +92,7 @@ The unit file is in [`deploy/jokic-pra-bot.service`](deploy/jokic-pra-bot.servic
 
 [`status_email.py`](status_email.py) sends a plain-text status email every day at 6:00 AM Eastern. The subject is `[Status] Jokic PRA bot - OK`, or `- ATTENTION` if anything failed in the last 24 hours. The body covers service status and uptime, games and tweets in the last 24 hours (and any skipped tweets with the reason), errors, the last successful post, the season record and the next game.
 
-It runs from its own systemd timer ([`deploy/jokic-pra-status.timer`](deploy/jokic-pra-status.timer) and [`.service`](deploy/jokic-pra-status.service)), not from the bot, so the email still goes out (reporting the service as stopped) if the bot has crashed. The bot appends errors and skipped tweets to `events.jsonl` (kept 14 days), and the script reads that file along with `state.json`, systemd and the journal. If the email can't be sent, it falls back to an ntfy phone alert.
+It runs from its own systemd timer ([`deploy/jokic-pra-status.timer`](deploy/jokic-pra-status.timer) and [`.service`](deploy/jokic-pra-status.service)), not from the bot, so the email still goes out (reporting the service as stopped) if the bot has crashed. The bot appends errors and skipped tweets to `events.jsonl` (kept 14 days), and the script reads that file along with `state.json`, systemd and the journal. It's sent through [ntfy's email forwarding](https://docs.ntfy.sh/publish/#e-mail-notifications) over HTTPS, because DigitalOcean blocks outgoing SMTP ports on droplets. If the email can't be sent, it falls back to an ntfy phone alert.
 
 ```bash
 python status_email.py --print   # build the email and print it without sending

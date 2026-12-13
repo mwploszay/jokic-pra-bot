@@ -4,12 +4,14 @@ Daily status email for the Jokic PRA bot.
 
 Runs on its own (a systemd timer, see deploy/jokic-pra-status.timer), separate from
 the bot, so the email still goes out if the bot has crashed. It reads systemd, the
-journal, state.json and events.jsonl, and sends one plain-text email via Gmail SMTP.
+journal, state.json and events.jsonl, and sends one plain-text email through ntfy's
+email forwarding over HTTPS (DigitalOcean blocks outgoing SMTP ports on droplets).
 
 Environment variables (on the server they come from /etc/jokic-pra-bot.env)
-  STATUS_SMTP_USER           Gmail address to send from (also the From address)
-  STATUS_SMTP_APP_PASSWORD   Gmail app password for that account
-  STATUS_EMAIL_TO            Recipient address
+  STATUS_EMAIL_TO            Recipient address (on ntfy.sh it must be verified in the ntfy account)
+  STATUS_NTFY_TOPIC          ntfy topic used to send the email (its own topic, so the daily
+                             report doesn't ping the phone like NTFY_TOPIC alerts do)
+  STATUS_NTFY_TOKEN          ntfy access token (tk_...); ntfy.sh only forwards email for accounts
   HIGHLIGHTLY_API_KEY        Used to look up the next game (the Odds API list is incomplete)
 
 Usage
@@ -18,13 +20,11 @@ Usage
 """
 import json
 import os
-import smtplib
 import subprocess
 import sys
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 import jokic_pra_bot as bot
@@ -33,7 +33,6 @@ SERVICE = "jokic-pra-bot"
 ET = ZoneInfo("America/New_York")
 WINDOW = timedelta(hours=24)
 NEXT_GAME_LOOKAHEAD_DAYS = 4     # Highlightly requests (1 per day looked at; 100/day shared with the bot)
-SMTP_HOST, SMTP_PORT = "smtp.gmail.com", 465
 SEND_ATTEMPTS = 3
 
 
@@ -260,21 +259,28 @@ class Report:
 
 
 def send(subject, body):
-    user = os.environ["STATUS_SMTP_USER"].strip()
-    password = os.environ["STATUS_SMTP_APP_PASSWORD"].replace(" ", "").strip()
-    msg = EmailMessage()
-    msg["From"] = user
-    msg["To"] = os.environ["STATUS_EMAIL_TO"].strip()
-    msg["Subject"] = subject
-    msg.set_content(body)
+    """Publish to the status topic with an Email header; ntfy emails it to the recipient."""
+    headers = {
+        "Title": subject,          # becomes the email subject
+        "Email": os.environ["STATUS_EMAIL_TO"].strip(),
+        "Priority": "low",
+    }
+    token = os.environ.get("STATUS_NTFY_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{bot.NTFY_BASE}/{os.environ['STATUS_NTFY_TOPIC'].strip()}"
     for attempt in range(1, SEND_ATTEMPTS + 1):
         try:
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-                s.login(user, password)
-                s.send_message(msg)
+            r = bot.requests.post(url, data=body.encode("utf-8"), headers=headers, timeout=30)
+            if r.status_code >= 400:
+                err = f"HTTP {r.status_code}: {r.text.strip()[:200]}"
+                # 4xx (other than rate limiting) means bad setup; retrying won't help.
+                if r.status_code < 500 and r.status_code != 429:
+                    raise RuntimeError(err)
+                raise ConnectionError(err)
             return
-        except smtplib.SMTPAuthenticationError:
-            raise   # retrying won't fix a wrong app password
+        except RuntimeError:
+            raise
         except Exception as e:
             if attempt == SEND_ATTEMPTS:
                 raise
